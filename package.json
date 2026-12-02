@@ -1,0 +1,23 @@
+{
+  "name": "dont-get-caught-classroom",
+  "version": "1.0.0",
+  "description": "찍히면 안돼! (Don't Get Caught!) 교실용 실시간 술래잡기 카메라 게임 웹 애플리케이션",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "install:client": "npm install --prefix client",
+    "build:client": "npm run build --prefix client",
+    "build": "npm run install:client && npm run build:client",
+    "start": "node server/index.js",
+    "dev:server": "node --watch server/index.js",
+    "dev:client": "npm run dev --prefix client"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "socket.io": "^4.8.1"
+  }
+}

@@ -1,0 +1,259 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    font-family: 'Noto Sans KR', -apple-system, BlinkMacSystemFont, sans-serif;
+    -webkit-tap-highlight-color: transparent;
+    user-select: none;
+  }
+}
+
+.font-display {
+  font-family: 'Jua', 'Noto Sans KR', sans-serif;
+}
+
+/* 카운트다운 팝 애니메이션 */
+@keyframes countdown-pop {
+  0% {
+    transform: scale(0.45);
+    opacity: 0;
+  }
+  35% {
+    transform: scale(1.12);
+    opacity: 1;
+  }
+  70% {
+    transform: scale(1);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(0.92);
+    opacity: 0.85;
+  }
+}
+
+.animate-countdown-pop {
+  animation: countdown-pop 0.85s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* 셔터 화이트 플래시 */
+@keyframes shutter-flash {
+  0% {
+    opacity: 0.92;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+.animate-shutter-flash {
+  animation: shutter-flash 190ms ease-out forwards;
+}
+
+/* 타이머 임박 펄스 */
+@keyframes urgent-pulse {
+  0%,
+  100% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(1.06);
+  }
+}
+
+.animate-urgent-pulse {
+  animation: urgent-pulse 0.55s ease-in-out infinite;
+}
+
+/* =========================================================
+   여학생 역동적 촬영 3-포즈 루프 애니메이션 (SVG + CSS)
+   총 주기: 4.5초 (각 포즈 1.5초씩 웅크려 찍기 -> 점프 찍기 -> 앉아 찍기)
+   ========================================================= */
+
+@keyframes pose-slot-1 {
+  0%, 30% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  33.33%, 97% {
+    opacity: 0;
+    transform: translateY(10px) scale(0.94);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes pose-slot-2 {
+  0%, 31% {
+    opacity: 0;
+    transform: translateY(18px) scale(0.92);
+  }
+  33.33%, 63.5% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  66.66%, 100% {
+    opacity: 0;
+    transform: translateY(-12px) scale(0.95);
+  }
+}
+
+@keyframes pose-slot-3 {
+  0%, 64.5% {
+    opacity: 0;
+    transform: translateY(10px) scale(0.94);
+  }
+  66.66%, 97% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(10px) scale(0.94);
+  }
+}
+
+/* 포즈별 미세 움직임 */
+@keyframes crouch-bob {
+  0%, 100% {
+    transform: translateY(0px) rotate(0deg);
+  }
+  45% {
+    transform: translateY(6px) rotate(-2deg);
+  }
+  70% {
+    transform: translateY(2px) rotate(1.5deg);
+  }
+}
+
+@keyframes jump-arc {
+  0%, 100% {
+    transform: translateY(10px) rotate(-4deg);
+  }
+  45% {
+    transform: translateY(-22px) rotate(3deg);
+  }
+  70% {
+    transform: translateY(-16px) rotate(1deg);
+  }
+}
+
+@keyframes sit-tilt {
+  0%, 100% {
+    transform: translate(0px, 0px) rotate(-2deg);
+  }
+  50% {
+    transform: translate(5px, -3px) rotate(4deg);
+  }
+}
+
+/* 카메라 렌즈 플래시 반짝임 (1.5초마다 = 매 포즈마다 찰칵!) */
+@keyframes camera-flash-burst {
+  0%, 35% {
+    opacity: 0;
+    transform: scale(0.2) rotate(0deg);
+  }
+  48% {
+    opacity: 1;
+    transform: scale(1.25) rotate(15deg);
+  }
+  68% {
+    opacity: 0;
+    transform: scale(1.6) rotate(30deg);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(0.2) rotate(0deg);
+  }
+}
+
+/* 스피드라인 펄스 */
+@keyframes speedlines-spin {
+  0% {
+    transform: rotate(0deg) scale(0.96);
+    opacity: 0.45;
+  }
+  50% {
+    transform: rotate(8deg) scale(1.04);
+    opacity: 0.8;
+  }
+  100% {
+    transform: rotate(0deg) scale(0.96);
+    opacity: 0.45;
+  }
+}
+
+/* 바닥 그림자 연동 */
+@keyframes shadow-pulse {
+  0%, 30% {
+    transform: scaleX(1.05);
+    opacity: 0.42;
+  }
+  48% {
+    transform: scaleX(0.55);
+    opacity: 0.2;
+  }
+  66%, 95% {
+    transform: scaleX(1.15);
+    opacity: 0.46;
+  }
+  100% {
+    transform: scaleX(1.05);
+    opacity: 0.42;
+  }
+}
+
+.pose-slot-1 {
+  animation: pose-slot-1 4.5s infinite;
+  transform-origin: center center;
+}
+
+.pose-slot-2 {
+  animation: pose-slot-2 4.5s infinite;
+  transform-origin: center center;
+}
+
+.pose-slot-3 {
+  animation: pose-slot-3 4.5s infinite;
+  transform-origin: center center;
+}
+
+.pose-crouch-motion {
+  animation: crouch-bob 1.5s ease-in-out infinite;
+  transform-origin: 200px 260px;
+}
+
+.pose-jump-motion {
+  animation: jump-arc 1.5s ease-in-out infinite;
+  transform-origin: 200px 180px;
+}
+
+.pose-sit-motion {
+  animation: sit-tilt 1.5s ease-in-out infinite;
+  transform-origin: 200px 250px;
+}
+
+.camera-flash-burst {
+  animation: camera-flash-burst 1.5s ease-out infinite;
+  transform-box: fill-box;
+  transform-origin: center center;
+}
+
+.speedlines-motion {
+  animation: speedlines-spin 2.4s ease-in-out infinite;
+  transform-origin: 200px 175px;
+}
+
+.shadow-motion {
+  animation: shadow-pulse 4.5s ease-in-out infinite;
+  transform-origin: 200px 308px;
+}

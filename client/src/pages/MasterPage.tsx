@@ -27,6 +27,7 @@ import { audioEngine } from '../utils/audioEngine';
 import { analyzePhotosBatch, getPoseLandmarker } from '../utils/poseAnalyzer';
 import { PhotographerAnimation } from '../components/PhotographerAnimation';
 import { PhotoGallery } from '../components/PhotoGallery';
+import { RulesModal } from '../components/RulesModal';
 
 const INITIAL_STATE: RoomState = {
   roomId: '',
@@ -50,9 +51,9 @@ export const MasterPage: React.FC = () => {
   const [roomState, setRoomState] = useState<RoomState>(INITIAL_STATE);
   const [connectedToServer, setConnectedToServer] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
+  const [isRulesOpen, setIsRulesOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
-  // 현재 라운드 사진 및 AI 포즈 분석 상태 (새 라운드/종료 시 즉시 완전 삭제)
   const [photos, setPhotos] = useState<CapturedPhoto[]>([]);
   const [analyses, setAnalyses] = useState<Record<string, PhotoAnalysisResult>>({});
   const [isAnalyzing, setIsAnalyzing] = useState(false);
@@ -62,7 +63,6 @@ export const MasterPage: React.FC = () => {
   }>({ done: 0, total: 0 });
   const [lanIpHint, setLanIpHint] = useState<string | null>(null);
 
-  // 메모리 완전 삭제 헬퍼
   const clearLocalPhotoMemory = () => {
     setPhotos((prev) => {
       prev.forEach((p) => {
@@ -82,7 +82,6 @@ export const MasterPage: React.FC = () => {
     }, 4000);
   };
 
-  // 로컬 개발 시 LAN IP 참고 조회 (배포 Render HTTPS 환경에서는 window.location.origin 그대로 사용)
   useEffect(() => {
     if (
       window.location.hostname === 'localhost' ||
@@ -99,14 +98,10 @@ export const MasterPage: React.FC = () => {
     }
   }, []);
 
-  // MediaPipe Pose Landmarker 백그라운드 사전 로딩 (갤러리 전환 속도 대폭 단축)
   useEffect(() => {
-    getPoseLandmarker().catch(() => {
-      // 분석 시점에 다시 시도
-    });
+    getPoseLandmarker().catch(() => {});
   }, []);
 
-  // Socket.io 연결 및 이벤트 바인딩
   useEffect(() => {
     const socket = io({
       transports: ['websocket', 'polling'],
@@ -178,7 +173,6 @@ export const MasterPage: React.FC = () => {
           return;
         }
 
-        // 사진 수신 직후 MediaPipe Pose Landmarker 전신 분석 실행
         setIsAnalyzing(true);
         setAnalysisProgress({ done: 0, total: incoming.length });
         const results = await analyzePhotosBatch(incoming, (done, total) => {
@@ -196,12 +190,12 @@ export const MasterPage: React.FC = () => {
     };
   }, []);
 
-  // 게임 페이즈 변화에 따른 효과음 & 긴장감 BGM 제어
   useEffect(() => {
     const prevPhase = prevPhaseRef.current;
     const currPhase = roomState.phase;
 
     if (currPhase === 'countdown') {
+      setIsRulesOpen(false);
       if (
         prevPhase !== 'countdown' ||
         prevCountdownRef.current !== roomState.countdownValue
@@ -284,7 +278,6 @@ export const MasterPage: React.FC = () => {
     socketRef.current?.emit('kick_camera');
   };
 
-  // 갤러리 화면 (AI 분석이 완전히 끝난 경우에만 진입)
   if (roomState.phase === 'gallery' && !isAnalyzing) {
     return (
       <PhotoGallery
@@ -297,7 +290,6 @@ export const MasterPage: React.FC = () => {
     );
   }
 
-  // 업로드 수신 중 또는 MediaPipe AI 분석 중 로딩 화면
   const showLoadingScreen =
     roomState.phase === 'uploading' ||
     (roomState.phase === 'gallery' && isAnalyzing);
@@ -309,7 +301,6 @@ export const MasterPage: React.FC = () => {
 
   return (
     <div className="relative flex h-screen w-screen flex-col overflow-hidden bg-[radial-gradient(ellipse_at_top,_#1e293b_0%,_#0b1020_65%,_#060913_100%)] text-white">
-      {/* 장식용 배경 글로우 */}
       <div className="pointer-events-none absolute -top-28 -left-28 h-96 w-96 rounded-full bg-rose-600/15 blur-3xl" />
       <div className="pointer-events-none absolute -bottom-28 -right-28 h-96 w-96 rounded-full bg-sky-500/15 blur-3xl" />
 
@@ -330,6 +321,15 @@ export const MasterPage: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-3">
+          {/* 눈에 띄는 규칙 설명 버튼 */}
+          <button
+            type="button"
+            onClick={() => setIsRulesOpen(true)}
+            className="flex items-center gap-1.5 rounded-full border border-amber-400/60 bg-gradient-to-r from-amber-500/20 to-rose-500/20 px-4 py-2 text-sm font-extrabold text-amber-200 shadow-[0_0_20px_rgba(251,191,36,0.22)] hover:from-amber-500/35 hover:to-rose-500/35 hover:text-white active:scale-95 transition cursor-pointer"
+          >
+            <span>📖 규칙 설명</span>
+          </button>
+
           {/* 서버 & 방 코드 뱃지 */}
           <div className="flex items-center gap-2 rounded-full border border-white/10 bg-white/5 px-4 py-2 text-sm font-bold">
             <span
@@ -377,12 +377,12 @@ export const MasterPage: React.FC = () => {
 
       {/* 토스트 알림 */}
       {toastMessage && (
-        <div className="z-50 fixed top-24 left-1/2 -translate-x-1/2 rounded-2xl border border-amber-400/50 bg-amber-950/90 px-6 py-3 text-base font-bold text-amber-100 shadow-2xl backdrop-blur">
+        <div className="z-40 fixed top-24 left-1/2 -translate-x-1/2 rounded-2xl border border-amber-400/50 bg-amber-950/90 px-6 py-3 text-base font-bold text-amber-100 shadow-2xl backdrop-blur">
           {toastMessage}
         </div>
       )}
 
-      {/* 메인 콘텐츠 스테이지 (남은 높이 100%, 스크롤 없음) */}
+      {/* 메인 콘텐츠 스테이지 */}
       <main className="relative z-10 flex flex-1 items-center justify-center overflow-hidden p-8">
         {/* ================= 1) 대기실 화면 (LOBBY) ================= */}
         {roomState.phase === 'lobby' && (
@@ -456,10 +456,13 @@ export const MasterPage: React.FC = () => {
             {/* 우측: 게임 규칙 + 제한 시간 설정 + 게임 준비 버튼 */}
             <div className="col-span-6 flex flex-col justify-between gap-6">
               <div>
-                <div className="inline-flex items-center gap-2 rounded-full bg-rose-500/15 border border-rose-400/40 px-4 py-1 text-sm font-bold text-rose-200 mb-3">
-                  <Sparkles className="h-4 w-4" />
-                  <span>교실 실시간 카메라 술래잡기</span>
+                <div className="flex items-center justify-between gap-3 mb-3">
+                  <div className="inline-flex items-center gap-2 rounded-full bg-rose-500/15 border border-rose-400/40 px-4 py-1 text-sm font-bold text-rose-200">
+                    <Sparkles className="h-4 w-4" />
+                    <span>교실 실시간 카메라 술래잡기</span>
+                  </div>
                 </div>
+
                 <h2 className="font-display text-5xl leading-tight text-white">
                   술래 카메라에<br />
                   <span className="bg-gradient-to-r from-rose-400 via-amber-300 to-sky-300 bg-clip-text text-transparent">
@@ -472,7 +475,7 @@ export const MasterPage: React.FC = () => {
                 </p>
               </div>
 
-              {/* 제한 시간 설정 컨트롤 (10초 단위 증감, 기본 30초) */}
+              {/* 제한 시간 설정 컨트롤 */}
               <div className="rounded-3xl border border-white/15 bg-slate-900/70 p-6 backdrop-blur">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-3">
@@ -520,7 +523,7 @@ export const MasterPage: React.FC = () => {
                 </div>
               </div>
 
-              {/* 게임 준비 버튼 (스마트폰 연결 완료 시 활성화) */}
+              {/* 게임 준비 버튼 */}
               <button
                 type="button"
                 onClick={handlePrepareGame}
@@ -619,9 +622,7 @@ export const MasterPage: React.FC = () => {
               <span>ROUND {roomState.roundNumber} 진행 중 · 찍히지 마세요!</span>
             </div>
 
-            {/* 대형 타이머 & 촬영 장수 */}
             <div className="grid w-full grid-cols-12 items-center gap-8 my-auto">
-              {/* 남은 시간 */}
               <div className="col-span-7 flex flex-col items-center justify-center rounded-[2rem] border border-white/15 bg-slate-900/75 p-10 shadow-2xl">
                 <span className="text-xl font-bold text-slate-400 tracking-wider uppercase">
                   남은 제한 시간
@@ -639,7 +640,6 @@ export const MasterPage: React.FC = () => {
                   <span className="ml-2 text-5xl text-slate-400">초</span>
                 </div>
 
-                {/* 타임 프로그레스 바 */}
                 <div className="mt-8 h-5 w-full overflow-hidden rounded-full bg-slate-800 p-1">
                   <div
                     className={`h-full rounded-full transition-all duration-700 ease-linear ${
@@ -654,7 +654,6 @@ export const MasterPage: React.FC = () => {
                 </div>
               </div>
 
-              {/* 현재 촬영된 장수 */}
               <div className="col-span-5 flex flex-col items-center justify-center rounded-[2rem] border border-white/15 bg-slate-900/75 p-10 shadow-2xl">
                 <span className="text-xl font-bold text-slate-400 tracking-wider uppercase">
                   현재 촬영된 사진
@@ -668,7 +667,6 @@ export const MasterPage: React.FC = () => {
                   </span>
                 </div>
 
-                {/* 20칸 필름 인디케이터 */}
                 <div className="mt-8 grid w-full grid-cols-10 gap-1.5">
                   {Array.from({ length: roomState.maxPhotos }).map((_, i) => (
                     <div
@@ -684,7 +682,6 @@ export const MasterPage: React.FC = () => {
               </div>
             </div>
 
-            {/* 하단 조기 종료 버튼 */}
             <div className="flex items-center justify-center">
               <button
                 type="button"
@@ -701,7 +698,6 @@ export const MasterPage: React.FC = () => {
         {/* ================= 4) 업로드 & AI 분석 로딩 화면 ================= */}
         {showLoadingScreen && (
           <div className="flex flex-col items-center justify-center text-center">
-            {/* 여학생 캐릭터 역동적 촬영 포즈 루프 SVG 애니메이션 */}
             <PhotographerAnimation />
 
             <h2 className="mt-4 font-display text-5xl text-white tracking-wide">
@@ -714,7 +710,6 @@ export const MasterPage: React.FC = () => {
                 : '술래 스마트폰에서 촬영한 사진들을 일괄 수신하고 있습니다...'}
             </p>
 
-            {/* 분석 진행 바 */}
             <div className="mt-6 h-4 w-[420px] max-w-[85vw] overflow-hidden rounded-full border border-white/15 bg-slate-900 p-0.5">
               {isAnalyzing && analysisProgress.total > 0 ? (
                 <div
@@ -738,6 +733,9 @@ export const MasterPage: React.FC = () => {
           </div>
         )}
       </main>
+
+      {/* 규칙 설명 모달 */}
+      <RulesModal isOpen={isRulesOpen} onClose={() => setIsRulesOpen(false)} />
     </div>
   );
 };

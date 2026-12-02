@@ -19,7 +19,6 @@
   font-family: 'Jua', 'Noto Sans KR', sans-serif;
 }
 
-/* 카운트다운 팝 애니메이션 */
 @keyframes countdown-pop {
   0% {
     transform: scale(0.45);
@@ -43,7 +42,6 @@
   animation: countdown-pop 0.85s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
-/* 셔터 화이트 플래시 */
 @keyframes shutter-flash {
   0% {
     opacity: 0.92;
@@ -57,7 +55,6 @@
   animation: shutter-flash 190ms ease-out forwards;
 }
 
-/* 타이머 임박 펄스 */
 @keyframes urgent-pulse {
   0%,
   100% {
@@ -72,10 +69,20 @@
   animation: urgent-pulse 0.55s ease-in-out infinite;
 }
 
-/* =========================================================
-   여학생 역동적 촬영 3-포즈 루프 애니메이션 (SVG + CSS)
-   총 주기: 4.5초 (각 포즈 1.5초씩 웅크려 찍기 -> 점프 찍기 -> 앉아 찍기)
-   ========================================================= */
+@keyframes modal-enter {
+  0% {
+    opacity: 0;
+    transform: scale(0.95) translateY(10px);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+.animate-modal-enter {
+  animation: modal-enter 220ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
 
 @keyframes pose-slot-1 {
   0%, 30% {
@@ -122,7 +129,6 @@
   }
 }
 
-/* 포즈별 미세 움직임 */
 @keyframes crouch-bob {
   0%, 100% {
     transform: translateY(0px) rotate(0deg);
@@ -156,7 +162,6 @@
   }
 }
 
-/* 카메라 렌즈 플래시 반짝임 (1.5초마다 = 매 포즈마다 찰칵!) */
 @keyframes camera-flash-burst {
   0%, 35% {
     opacity: 0;
@@ -176,7 +181,6 @@
   }
 }
 
-/* 스피드라인 펄스 */
 @keyframes speedlines-spin {
   0% {
     transform: rotate(0deg) scale(0.96);
@@ -192,7 +196,6 @@
   }
 }
 
-/* 바닥 그림자 연동 */
 @keyframes shadow-pulse {
   0%, 30% {
     transform: scaleX(1.05);

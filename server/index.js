@@ -16,6 +16,12 @@ const MIN_DURATION_SEC = 10;
 const MAX_DURATION_SEC = 180;
 const DEFAULT_DURATION_SEC = 30;
 
+// 다중 반 동시 접속 대비 유휴 방 자동 정리 설정 (30분 무활동 시 자동 삭제)
+const ROOM_IDLE_TTL_MS = 30 * 60 * 1000;
+const ROOM_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
+// 마스터 수신 ACK가 지연/누락될 경우에도 서버 RAM을 보호하기 위한 안전 해제 시간 (15초)
+const PHOTO_ACK_FALLBACK_MS = 15 * 1000;
+
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: '1mb' }));
@@ -61,7 +67,14 @@ function getLocalNetworkIps() {
   return ips;
 }
 
+function touchRoom(room) {
+  if (room) {
+    room.lastActivityAt = Date.now();
+  }
+}
+
 function clearTimers(room) {
+  if (!room) return;
   if (room.countdownInterval) {
     clearInterval(room.countdownInterval);
     room.countdownInterval = null;
@@ -74,13 +87,23 @@ function clearTimers(room) {
     clearTimeout(room.uploadFallbackTimeout);
     room.uploadFallbackTimeout = null;
   }
+  if (room.photoAckCleanupTimeout) {
+    clearTimeout(room.photoAckCleanupTimeout);
+    room.photoAckCleanupTimeout = null;
+  }
 }
 
 /**
- * 이전 라운드 이미지 데이터를 서버 메모리(RAM)에서 즉시 완전 삭제 (GC 유도)
+ * 서버 메모리(RAM)에 임시 보관된 사진 배열 데이터를 즉시 완전 해제 (GC 유도)
+ * @param {object} room
+ * @param {boolean} resetCount - 새 라운드/종료 시에는 true, ACK 수신 후 이미지 바이트만 해제할 때는 false
  */
-function clearRoomPhotos(room) {
+function clearRoomPhotos(room, resetCount = true) {
   if (!room) return;
+  if (room.photoAckCleanupTimeout) {
+    clearTimeout(room.photoAckCleanupTimeout);
+    room.photoAckCleanupTimeout = null;
+  }
   if (Array.isArray(room.photos)) {
     for (let i = 0; i < room.photos.length; i += 1) {
       if (room.photos[i]) {
@@ -91,7 +114,9 @@ function clearRoomPhotos(room) {
     room.photos.length = 0;
   }
   room.photos = [];
-  room.photoCount = 0;
+  if (resetCount) {
+    room.photoCount = 0;
+  }
 
   if (typeof global.gc === 'function') {
     try {
@@ -101,6 +126,41 @@ function clearRoomPhotos(room) {
     }
   }
 }
+
+function destroyRoom(roomId) {
+  const room = rooms.get(roomId);
+  if (!room) return;
+  clearTimers(room);
+  clearRoomPhotos(room, true);
+  rooms.delete(roomId);
+}
+
+// 30분 이상 활동이 없는 유휴/빈 방 자동 정리 스케줄러
+const idleRoomSweepInterval = setInterval(() => {
+  const now = Date.now();
+  for (const [roomId, room] of rooms.entries()) {
+    const masterAlive =
+      room.masterSocketId && io.sockets.sockets.get(room.masterSocketId)?.connected;
+    const cameraAlive =
+      room.cameraSocketId && io.sockets.sockets.get(room.cameraSocketId)?.connected;
+    const idleDuration = now - (room.lastActivityAt || 0);
+
+    if ((!masterAlive && !cameraAlive) || idleDuration >= ROOM_IDLE_TTL_MS) {
+      if (masterAlive) {
+        io.to(room.masterSocketId).emit('room_expired', {
+          message: '장시간 활동이 없어 교실 세션이 자동 정리되었습니다.',
+        });
+      }
+      if (cameraAlive) {
+        io.to(room.cameraSocketId).emit('master_disconnected', {
+          message: '장시간 활동이 없어 교실 세션이 종료되었습니다.',
+        });
+      }
+      destroyRoom(roomId);
+    }
+  }
+}, ROOM_SWEEP_INTERVAL_MS);
+idleRoomSweepInterval.unref?.();
 
 function getPublicRoomState(room) {
   return {
@@ -118,6 +178,7 @@ function getPublicRoomState(room) {
 }
 
 function broadcastState(room) {
+  touchRoom(room);
   io.to(room.roomId).emit('room_state', getPublicRoomState(room));
 }
 
@@ -125,6 +186,7 @@ function finishRound(room, reason) {
   if (!room || room.phase !== 'playing') return;
 
   clearTimers(room);
+  touchRoom(room);
   room.phase = 'uploading';
   room.endReason = reason;
   broadcastState(room);
@@ -135,7 +197,6 @@ function finishRound(room, reason) {
     expectedPhotoCount: room.photoCount,
   });
 
-  // 카메라 연결이 끊겼거나 응답이 없을 때 무한 대기를 막는 안전 타임아웃 (45초)
   room.uploadFallbackTimeout = setTimeout(() => {
     if (room.phase === 'uploading') {
       room.phase = 'gallery';
@@ -149,12 +210,18 @@ function finishRound(room, reason) {
   }, 45000);
 }
 
-// API 엔드포인트
 app.get('/api/health', (_req, res) => {
   const mem = process.memoryUsage();
+  let storedPhotosInRam = 0;
+  for (const room of rooms.values()) {
+    if (Array.isArray(room.photos)) {
+      storedPhotosInRam += room.photos.length;
+    }
+  }
   res.json({
     status: 'ok',
     activeRooms: rooms.size,
+    storedPhotosInRam,
     memoryMB: {
       rss: Math.round(mem.rss / 1024 / 1024),
       heapUsed: Math.round(mem.heapUsed / 1024 / 1024),
@@ -170,7 +237,6 @@ app.get('/api/network-info', (_req, res) => {
   });
 });
 
-// Socket.io 실시간 게임 제어
 io.on('connection', (socket) => {
   socket.data.role = null;
   socket.data.roomId = null;
@@ -185,7 +251,6 @@ io.on('connection', (socket) => {
     let room = null;
     if (requestedRoomId && rooms.has(requestedRoomId)) {
       const existing = rooms.get(requestedRoomId);
-      // 기존 마스터 소켓이 끊긴 경우에만 재연결 허용
       if (!existing.masterSocketId || existing.masterSocketId === socket.id) {
         room = existing;
         room.masterSocketId = socket.id;
@@ -206,13 +271,16 @@ io.on('connection', (socket) => {
         photoCount: 0,
         photos: [],
         endReason: null,
+        lastActivityAt: Date.now(),
         countdownInterval: null,
         roundInterval: null,
         uploadFallbackTimeout: null,
+        photoAckCleanupTimeout: null,
       };
       rooms.set(roomId, room);
     }
 
+    touchRoom(room);
     socket.data.role = 'master';
     socket.data.roomId = room.roomId;
     socket.join(room.roomId);
@@ -236,7 +304,6 @@ io.on('connection', (socket) => {
 
     const room = rooms.get(roomId);
 
-    // 단 1대의 카메라 단말기만 연결 허용
     if (room.cameraSocketId && room.cameraSocketId !== socket.id) {
       const existingSocket = io.sockets.sockets.get(room.cameraSocketId);
       if (existingSocket && existingSocket.connected) {
@@ -246,11 +313,11 @@ io.on('connection', (socket) => {
         });
         return;
       }
-      // 죽은 소켓 정리
       room.cameraSocketId = null;
     }
 
     room.cameraSocketId = socket.id;
+    touchRoom(room);
     socket.data.role = 'camera';
     socket.data.roomId = room.roomId;
     socket.join(room.roomId);
@@ -276,14 +343,14 @@ io.on('connection', (socket) => {
     broadcastState(room);
   });
 
-  // 4. 게임 준비 화면 전환 (대기실 -> 준비)
+  // 4. 게임 준비 화면 전환
   socket.on('prepare_game', () => {
     if (socket.data.role !== 'master') return;
     const room = rooms.get(socket.data.roomId);
     if (!room || !room.cameraSocketId) return;
 
     clearTimers(room);
-    clearRoomPhotos(room);
+    clearRoomPhotos(room, true);
     room.phase = 'ready';
     room.remainingSeconds = room.durationSeconds;
     room.endReason = null;
@@ -292,14 +359,13 @@ io.on('connection', (socket) => {
     broadcastState(room);
   });
 
-  // 4-1. 준비 -> 대기실 복귀
   socket.on('back_to_lobby', () => {
     if (socket.data.role !== 'master') return;
     const room = rooms.get(socket.data.roomId);
     if (!room) return;
 
     clearTimers(room);
-    clearRoomPhotos(room);
+    clearRoomPhotos(room, true);
     room.phase = 'lobby';
     room.remainingSeconds = room.durationSeconds;
     room.endReason = null;
@@ -308,7 +374,6 @@ io.on('connection', (socket) => {
     broadcastState(room);
   });
 
-  // 4-2. 대기실에서 현재 연결된 카메라 연결 해제 (술래 교체용)
   socket.on('kick_camera', () => {
     if (socket.data.role !== 'master') return;
     const room = rooms.get(socket.data.roomId);
@@ -326,12 +391,12 @@ io.on('connection', (socket) => {
     }
 
     clearTimers(room);
-    clearRoomPhotos(room);
+    clearRoomPhotos(room, true);
     room.phase = 'lobby';
     broadcastState(room);
   });
 
-  // 5. 게임 시작 (3초 카운트다운 -> 게임 진행)
+  // 5. 게임 시작 (3초 카운트다운 -> 진행)
   socket.on('start_game', () => {
     if (socket.data.role !== 'master') return;
     const room = rooms.get(socket.data.roomId);
@@ -339,7 +404,7 @@ io.on('connection', (socket) => {
     if (room.phase !== 'ready' && room.phase !== 'lobby') return;
 
     clearTimers(room);
-    clearRoomPhotos(room);
+    clearRoomPhotos(room, true);
     io.to(room.roomId).emit('clear_client_memory');
 
     room.phase = 'countdown';
@@ -363,7 +428,6 @@ io.on('connection', (socket) => {
         clearInterval(room.countdownInterval);
         room.countdownInterval = null;
 
-        // 카운트다운 종료 -> 게임 진행 시작
         room.phase = 'playing';
         room.countdownValue = 0;
         room.remainingSeconds = room.durationSeconds;
@@ -387,12 +451,13 @@ io.on('connection', (socket) => {
     }, 1000);
   });
 
-  // 6. 모바일 촬영 카운트 동기화 (이미지 전송 없이 초경량 숫자만 갱신)
+  // 6. 모바일 촬영 카운트 동기화
   socket.on('photo_captured', (payload = {}) => {
     if (socket.data.role !== 'camera') return;
     const room = rooms.get(socket.data.roomId);
     if (!room || room.phase !== 'playing') return;
 
+    touchRoom(room);
     const reportedCount = Number(payload.count);
     room.photoCount = Number.isFinite(reportedCount)
       ? Math.max(room.photoCount, Math.min(MAX_PHOTOS_PER_ROUND, reportedCount))
@@ -408,7 +473,6 @@ io.on('connection', (socket) => {
     }
   });
 
-  // 6-1. 20장 도달 즉시 종료 신호
   socket.on('round_limit_reached', () => {
     if (socket.data.role !== 'camera') return;
     const room = rooms.get(socket.data.roomId);
@@ -418,7 +482,6 @@ io.on('connection', (socket) => {
     finishRound(room, 'limit_reached');
   });
 
-  // 6-2. 마스터에서 수동 조기 종료
   socket.on('force_finish_round', () => {
     if (socket.data.role !== 'master') return;
     const room = rooms.get(socket.data.roomId);
@@ -427,11 +490,13 @@ io.on('connection', (socket) => {
     finishRound(room, 'manual_stop');
   });
 
-  // 7. 라운드 종료 후 사진 일괄 업로드 (Socket.io 단건 일괄 전송)
+  // 7. 라운드 종료 후 사진 일괄 업로드 -> 마스터 전달 -> ACK 수신 즉시 서버 RAM 완전 삭제
   socket.on('upload_photos', (payload = {}, ack) => {
     if (socket.data.role !== 'camera') return;
     const room = rooms.get(socket.data.roomId);
     if (!room) return;
+
+    touchRoom(room);
 
     if (room.uploadFallbackTimeout) {
       clearTimeout(room.uploadFallbackTimeout);
@@ -439,49 +504,68 @@ io.on('connection', (socket) => {
     }
 
     const incoming = Array.isArray(payload.photos) ? payload.photos : [];
-    const safePhotos = incoming.slice(0, MAX_PHOTOS_PER_ROUND).map((p, idx) => ({
-      id: typeof p.id === 'string' ? p.id : `photo-${Date.now()}-${idx}`,
-      index: idx,
-      dataUrl: typeof p.dataUrl === 'string' ? p.dataUrl : '',
-      width: Number(p.width) || 0,
-      height: Number(p.height) || 0,
-      capturedAt: Number(p.capturedAt) || Date.now(),
-    })).filter((p) => p.dataUrl.startsWith('data:image/'));
+    const safePhotos = incoming
+      .slice(0, MAX_PHOTOS_PER_ROUND)
+      .map((p, idx) => ({
+        id: typeof p.id === 'string' ? p.id : `photo-${Date.now()}-${idx}`,
+        index: idx,
+        dataUrl: typeof p.dataUrl === 'string' ? p.dataUrl : '',
+        width: Number(p.width) || 0,
+        height: Number(p.height) || 0,
+        capturedAt: Number(p.capturedAt) || Date.now(),
+      }))
+      .filter((p) => p.dataUrl.startsWith('data:image/'));
 
-    // 이전 라운드 데이터 덮어쓰기 전 정리
-    clearRoomPhotos(room);
+    clearRoomPhotos(room, true);
     room.photos = safePhotos;
     room.photoCount = safePhotos.length;
 
-    // 마스터에게 사진 묶음 즉시 전달
     if (room.masterSocketId) {
       io.to(room.masterSocketId).emit('photos_received', {
         roundNumber: room.roundNumber,
         photos: room.photos,
         timedOut: false,
       });
+
+      // 마스터 ACK가 유실되더라도 15초 후 서버 RAM 이미지 배열을 자동 비워 다중 학급 RAM 보호
+      room.photoAckCleanupTimeout = setTimeout(() => {
+        clearRoomPhotos(room, false);
+      }, PHOTO_ACK_FALLBACK_MS);
+    } else {
+      // 마스터가 없다면 즉시 비움
+      clearRoomPhotos(room, false);
     }
 
-    // ACK 응답 후 카메라는 즉시 로컬 메모리 해제 가능
     if (typeof ack === 'function') {
       ack({ ok: true, receivedCount: safePhotos.length });
     }
 
-    // 마스터로 전달이 완료되었으므로 서버 RAM 복사본은 유지하되 다음 라운드/종료 시 완전 삭제
-    // (Render 무료 티어 RAM 절약을 위해 전달 완료 직후 짧은 지연 후 참조 정리도 가능하지만,
-    //  요구사항: "서버 메모리(RAM)에만 현재 라운드 데이터를 임시 저장. 새 라운드가 시작되거나 게임이 종료되면 즉시 완전 삭제")
     room.phase = 'gallery';
     broadcastState(room);
   });
 
-  // 8. 다음 라운드 진행 (메모리 즉시 완전 삭제)
+  // 7-1. 마스터(전자칠판)가 사진 수신 완료 직후 전송하는 ACK -> 서버 RAM 사진 데이터 즉시 완전 삭제
+  socket.on('photos_received_ack', (_payload = {}, ack) => {
+    if (socket.data.role !== 'master') return;
+    const room = rooms.get(socket.data.roomId);
+    if (!room) return;
+
+    touchRoom(room);
+    clearRoomPhotos(room, false);
+
+    if (typeof ack === 'function') {
+      ack({ cleared: true });
+    }
+  });
+
+  // 8. 다음 라운드 진행
   socket.on('next_round', () => {
     if (socket.data.role !== 'master') return;
     const room = rooms.get(socket.data.roomId);
     if (!room) return;
 
     clearTimers(room);
-    clearRoomPhotos(room);
+    clearRoomPhotos(room, true);
 
     room.roundNumber += 1;
     room.remainingSeconds = room.durationSeconds;
@@ -492,14 +576,14 @@ io.on('connection', (socket) => {
     broadcastState(room);
   });
 
-  // 9. 게임 종료 (메모리 즉시 완전 삭제 및 대기실 초기화)
+  // 9. 게임 종료
   socket.on('end_game', () => {
     if (socket.data.role !== 'master') return;
     const room = rooms.get(socket.data.roomId);
     if (!room) return;
 
     clearTimers(room);
-    clearRoomPhotos(room);
+    clearRoomPhotos(room, true);
 
     room.roundNumber = 1;
     room.remainingSeconds = room.durationSeconds;
@@ -517,6 +601,7 @@ io.on('connection', (socket) => {
     if (!roomId || !rooms.has(roomId)) return;
 
     const room = rooms.get(roomId);
+    touchRoom(room);
 
     if (socket.data.role === 'camera' && room.cameraSocketId === socket.id) {
       room.cameraSocketId = null;
@@ -524,12 +609,11 @@ io.on('connection', (socket) => {
       if (room.phase === 'countdown' || room.phase === 'playing') {
         clearTimers(room);
         room.phase = 'lobby';
-        clearRoomPhotos(room);
+        clearRoomPhotos(room, true);
         io.to(room.roomId).emit('camera_disconnected_midgame', {
           message: '술래 스마트폰 연결이 끊어져 대기실로 돌아갑니다.',
         });
       } else if (room.phase === 'uploading') {
-        // 업로드 중 끊겼다면 대기 없이 빈 갤러리로 전환
         clearTimers(room);
         room.phase = 'gallery';
         if (room.masterSocketId) {
@@ -545,21 +629,16 @@ io.on('connection', (socket) => {
 
       broadcastState(room);
     } else if (socket.data.role === 'master' && room.masterSocketId === socket.id) {
-      // 마스터가 닫히면 방 정리 및 카메라 알림 + 메모리 완전 삭제
-      clearTimers(room);
-      clearRoomPhotos(room);
-
       if (room.cameraSocketId) {
         io.to(room.cameraSocketId).emit('master_disconnected', {
           message: '전자칠판(마스터) 연결이 종료되었습니다.',
         });
       }
-      rooms.delete(roomId);
+      destroyRoom(roomId);
     }
   });
 });
 
-// 프로덕션 빌드된 React 클라이언트 서빙 (Render.com 단일 서비스 배포 최적화)
 const clientDistPath = path.resolve(__dirname, '../client/dist');
 if (fs.existsSync(clientDistPath)) {
   app.use(express.static(clientDistPath));

@@ -27,6 +27,36 @@ interface LocalRawFrame {
 
 const MAX_UPLOAD_WIDTH = 1024;
 const JPEG_QUALITY = 0.8;
+const HARDWARE_SHUTTER_DEBOUNCE_MS = 250;
+
+// 하드웨어 물리 버튼(측면 볼륨, 블루투스 셔터, 카메라 키 등) 매칭 목록
+const HARDWARE_SHUTTER_KEYS = new Set([
+  'VolumeUp',
+  'VolumeDown',
+  'AudioVolumeUp',
+  'AudioVolumeDown',
+  'Camera',
+  'CameraFocus',
+  'MediaPlayPause',
+  'Enter',
+  ' ',
+  'Space',
+  'Spacebar',
+]);
+
+const HARDWARE_SHUTTER_KEYCODES = new Set([
+  13,  // Enter (블루투스 리모컨/일부 셔터)
+  24,  // Android KEYCODE_VOLUME_UP
+  25,  // Android KEYCODE_VOLUME_DOWN
+  27,  // Android KEYCODE_CAMERA
+  32,  // Space
+  174, // AudioVolumeDown
+  175, // AudioVolumeUp
+]);
+
+// 0.1초 무음 WAV (volumechange 보조 감지용 초경량 데이터 URI)
+const SILENT_WAV_DATA_URI =
+  'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
 
 const INITIAL_ROOM: RoomState = {
   roomId: '',
@@ -46,12 +76,14 @@ export const CameraPage: React.FC = () => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const wakeLockRef = useRef<ScreenWakeLockManager | null>(null);
+  const volumeProbeAudioRef = useRef<HTMLAudioElement | null>(null);
 
-  // 셔터 딜레이 0초를 위한 로컬 메모리(배열) 저장소 (네트워크 전송 없음)
   const capturedFramesRef = useRef<LocalRawFrame[]>([]);
   const isUploadingRef = useRef<boolean>(false);
   const phaseRef = useRef<RoomState['phase']>('lobby');
   const maxPhotosRef = useRef<number>(20);
+  const roundNumberRef = useRef<number>(1);
+  const lastHardwareTriggerRef = useRef<number>(0);
 
   const [roomIdParam] = useState<string>(() => {
     const params = new URLSearchParams(window.location.search);
@@ -74,7 +106,6 @@ export const CameraPage: React.FC = () => {
   const [uploadDone, setUploadDone] = useState(false);
   const [isLandscapeWarning, setIsLandscapeWarning] = useState(false);
 
-  // 로컬 촬영 메모리 즉시 완전 삭제 (GC 유도)
   const clearCapturedMemory = useCallback(() => {
     const frames = capturedFramesRef.current;
     for (let i = 0; i < frames.length; i += 1) {
@@ -96,9 +127,7 @@ export const CameraPage: React.FC = () => {
       lock?: (orientation: string) => Promise<void>;
     };
     if (orientation && typeof orientation.lock === 'function') {
-      orientation.lock('portrait').catch(() => {
-        // 일부 모바일 브라우저(iOS Safari 등)는 전체화면 외 orientation lock 미지원 -> 안내 오버레이로 대응
-      });
+      orientation.lock('portrait').catch(() => {});
     }
 
     const checkOrientation = () => {
@@ -120,7 +149,7 @@ export const CameraPage: React.FC = () => {
     };
   }, []);
 
-  // 접속 즉시 Screen Wake Lock API 활성화
+  // 접속 즉시 Wake Lock 활성화 + 첫 터치 시 AudioContext 반드시 활성화/Resume
   useEffect(() => {
     const manager = new ScreenWakeLockManager((locked) => {
       setWakeLockActive(locked);
@@ -128,21 +157,21 @@ export const CameraPage: React.FC = () => {
     wakeLockRef.current = manager;
     manager.enable();
 
-    const handleFirstInteraction = () => {
+    const handleUserGesture = () => {
       audioEngine.unlock();
       manager.request();
     };
-    window.addEventListener('pointerdown', handleFirstInteraction, {
-      passive: true,
-    });
+    window.addEventListener('pointerdown', handleUserGesture, { passive: true });
+    window.addEventListener('touchstart', handleUserGesture, { passive: true });
 
     return () => {
-      window.removeEventListener('pointerdown', handleFirstInteraction);
+      window.removeEventListener('pointerdown', handleUserGesture);
+      window.removeEventListener('touchstart', handleUserGesture);
       manager.disable();
     };
   }, []);
 
-  // 모션 블러 최소화 후면 카메라 스트림 획득 (60fps + 고해상도 우선, 자동 폴백)
+  // 모션 블러 최소화 후면 카메라 스트림 요청
   const startCameraStream = useCallback(async () => {
     if (streamRef.current) {
       const hasLiveTrack = streamRef.current
@@ -224,7 +253,7 @@ export const CameraPage: React.FC = () => {
       try {
         await videoRef.current.play();
       } catch {
-        // playsInline + muted이므로 대부분 자동 재생됨
+        // ignore
       }
     }
 
@@ -244,7 +273,7 @@ export const CameraPage: React.FC = () => {
     setCameraReady(false);
   }, []);
 
-  // 라운드 종료 시 일괄 리사이징(최대 너비 1024px) & JPEG 압축(0.8) 후 Socket.io 한 번에 전송
+  // 라운드 종료 시 일괄 리사이즈(최대 1024px) & JPEG 0.8 압축 후 Socket.io 전송
   const flushAndUploadPhotos = useCallback(async () => {
     if (isUploadingRef.current) return;
     isUploadingRef.current = true;
@@ -258,7 +287,6 @@ export const CameraPage: React.FC = () => {
         : '촬영된 사진이 없어 결과를 전송 중...'
     );
 
-    // 압축 변환 시 UI 업데이트를 허용하기 위해 짧은 프레임 양보
     await new Promise((r) => window.requestAnimationFrame(() => r(undefined)));
 
     const payloadPhotos: Array<{
@@ -276,7 +304,6 @@ export const CameraPage: React.FC = () => {
         let outW = frame.width;
         let outH = frame.height;
 
-        // 최대 너비 1024px 안전 보장 리사이징
         if (outW > MAX_UPLOAD_WIDTH) {
           const ratio = MAX_UPLOAD_WIDTH / outW;
           outW = MAX_UPLOAD_WIDTH;
@@ -300,7 +327,7 @@ export const CameraPage: React.FC = () => {
           capturedAt: frame.capturedAt,
         });
       } catch {
-        // 개별 프레임 실패 시 건너뜀
+        // skip
       }
     }
 
@@ -314,7 +341,6 @@ export const CameraPage: React.FC = () => {
         'upload_photos',
         { roomId: roomIdParam, photos: payloadPhotos },
         () => {
-          // 전송 완료 확인 직후 스마트폰 메모리에서 즉시 완전 삭제
           clearCapturedMemory();
           setUploadDone(true);
           setUploadStatusText('전송 완료! 전자칠판에서 결과를 확인하세요.');
@@ -352,6 +378,7 @@ export const CameraPage: React.FC = () => {
       setConnectionStatus('connected');
       phaseRef.current = state.phase;
       maxPhotosRef.current = state.maxPhotos;
+      roundNumberRef.current = state.roundNumber;
       setRoomState(state);
     });
 
@@ -381,6 +408,7 @@ export const CameraPage: React.FC = () => {
     socket.on('room_state', (state: RoomState) => {
       phaseRef.current = state.phase;
       maxPhotosRef.current = state.maxPhotos;
+      roundNumberRef.current = state.roundNumber;
       setRoomState(state);
     });
 
@@ -405,19 +433,17 @@ export const CameraPage: React.FC = () => {
     };
   }, [roomIdParam, clearCapturedMemory, flushAndUploadPhotos, stopCameraStream]);
 
-  // 페이즈별 카메라 스트림 자동 제어 (카운트다운부터 미리 켜서 게임 시작 즉시 0ms 촬영 준비)
+  // 페이즈별 카메라 스트림 자동 제어
   useEffect(() => {
     if (connectionStatus !== 'connected') return;
 
     if (roomState.phase === 'countdown' || roomState.phase === 'playing') {
       startCameraStream();
     } else if (roomState.phase === 'uploading' || roomState.phase === 'gallery') {
-      // 라운드 종료 후에는 카메라 센서 휴식 (배터리/발열 절감)
       stopCameraStream();
     }
   }, [connectionStatus, roomState.phase, startCameraStream, stopCameraStream]);
 
-  // video 엘리먼트가 마운트될 때 이미 준비된 스트림 즉시 연결
   useEffect(() => {
     if (
       (roomState.phase === 'countdown' || roomState.phase === 'playing') &&
@@ -431,8 +457,8 @@ export const CameraPage: React.FC = () => {
     }
   }, [roomState.phase, cameraReady]);
 
-  // 셔터 클릭 시 무지연 로컬 캡처 (네트워크 이미지 전송 0, 딜레이 0초)
-  const handleShutter = () => {
+  // 핵심 셔터 촬영 로직 (무지연 로컬 캡처 + 선명한 찰칵음 + 뚜렷한 진동 피드백)
+  const handleShutter = useCallback(() => {
     if (phaseRef.current !== 'playing') return;
     if (isUploadingRef.current) return;
     if (capturedFramesRef.current.length >= maxPhotosRef.current) return;
@@ -440,14 +466,19 @@ export const CameraPage: React.FC = () => {
     const video = videoRef.current;
     if (!video || video.readyState < 2 || video.videoWidth === 0) return;
 
-    // 1) 즉시 피드백 (셔터음 + 화면 화이트 플래시 + 짧은 진동)
+    // 1) 즉각적 청각·촉각·시각 피드백 (선명한 찰칵음 + [60, 30, 60]ms 2단 진동 + 화이트 플래시)
+    audioEngine.unlock();
     audioEngine.playShutterSound();
     setFlashTrigger((n) => n + 1);
     if (typeof navigator.vibrate === 'function') {
-      navigator.vibrate(25);
+      try {
+        navigator.vibrate([60, 30, 60]);
+      } catch {
+        // 일부 환경에서 vibrate 차단 시 무시
+      }
     }
 
-    // 2) 촬영 순간 오프스크린 <canvas>에 현재 비디오 프레임을 즉시 드로잉 (모션 블러/지연 최소화)
+    // 2) 촬영 순간 오프스크린 <canvas>에 즉시 드로잉 (딜레이 0초)
     const srcW = video.videoWidth;
     const srcH = video.videoHeight;
     let targetW = srcW;
@@ -468,7 +499,7 @@ export const CameraPage: React.FC = () => {
 
     const nextIndex = capturedFramesRef.current.length + 1;
     capturedFramesRef.current.push({
-      id: `r${roomState.roundNumber}-p${nextIndex}-${Date.now()}`,
+      id: `r${roundNumberRef.current}-p${nextIndex}-${Date.now()}`,
       canvas: offscreen,
       width: targetW,
       height: targetH,
@@ -476,16 +507,105 @@ export const CameraPage: React.FC = () => {
     });
     setLocalPhotoCount(nextIndex);
 
-    // 3) 서버에는 초경량 카운트 숫자만 통지 (이미지 데이터 없음)
+    // 3) 서버에 가벼운 카운트만 동기화
     socketRef.current?.emit('photo_captured', { count: nextIndex });
 
-    // 4) 최대 20장 도달 시 즉시 라운드 종료 신호 전송
+    // 4) 20장 도달 시 즉시 종료 신호
     if (nextIndex >= maxPhotosRef.current) {
       socketRef.current?.emit('round_limit_reached');
     }
-  };
+  }, []);
 
-  // ================= 접속 차단 / 오류 / 연결 해제 화면 =================
+  // 측면 물리 버튼(볼륨 업/다운, 카메라, 블루투스 리모컨, Enter/Space) + volumechange 촬영 연동
+  useEffect(() => {
+    if (connectionStatus !== 'connected' || roomState.phase !== 'playing') {
+      if (volumeProbeAudioRef.current) {
+        volumeProbeAudioRef.current.pause();
+      }
+      return;
+    }
+
+    const triggerHardwareShutter = () => {
+      const now = Date.now();
+      if (now - lastHardwareTriggerRef.current < HARDWARE_SHUTTER_DEBOUNCE_MS) {
+        return;
+      }
+      lastHardwareTriggerRef.current = now;
+      handleShutter();
+    };
+
+    const isHardwareShutterEvent = (e: KeyboardEvent) => {
+      if (e.repeat) return false;
+      const legacyCode =
+        (e as unknown as { keyCode?: number; which?: number }).keyCode ||
+        (e as unknown as { which?: number }).which ||
+        0;
+      return (
+        HARDWARE_SHUTTER_KEYS.has(e.key) ||
+        HARDWARE_SHUTTER_KEYS.has(e.code) ||
+        HARDWARE_SHUTTER_KEYCODES.has(legacyCode)
+      );
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (!isHardwareShutterEvent(e)) return;
+      e.preventDefault();
+      triggerHardwareShutter();
+    };
+
+    const handleKeyUp = (e: KeyboardEvent) => {
+      // 일부 모바일 브라우저는 VolumeUp/Down 이벤트를 keyup으로만 전달
+      if (!isHardwareShutterEvent(e)) return;
+      e.preventDefault();
+      triggerHardwareShutter();
+    };
+
+    window.addEventListener('keydown', handleKeyDown, { passive: false });
+    window.addEventListener('keyup', handleKeyUp, { passive: false });
+
+    // 보조: 숨김 무음 오디오의 volumechange 이벤트 감지 (볼륨 버튼으로 미디어 볼륨이 바뀔 때 반응)
+    let ignoreProgrammaticVolume = false;
+    const probeAudio = volumeProbeAudioRef.current;
+    const handleVolumeChange = () => {
+      if (ignoreProgrammaticVolume) return;
+      triggerHardwareShutter();
+      if (probeAudio) {
+        ignoreProgrammaticVolume = true;
+        try {
+          probeAudio.volume = 0.5;
+        } catch {
+          // iOS 등 볼륨 읽기 전용 환경 무시
+        }
+        window.setTimeout(() => {
+          ignoreProgrammaticVolume = false;
+        }, 60);
+      }
+    };
+
+    if (probeAudio) {
+      ignoreProgrammaticVolume = true;
+      try {
+        probeAudio.volume = 0.5;
+      } catch {
+        // ignore
+      }
+      window.setTimeout(() => {
+        ignoreProgrammaticVolume = false;
+      }, 60);
+      probeAudio.addEventListener('volumechange', handleVolumeChange);
+      probeAudio.play().catch(() => {});
+    }
+
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keyup', handleKeyUp);
+      if (probeAudio) {
+        probeAudio.removeEventListener('volumechange', handleVolumeChange);
+        probeAudio.pause();
+      }
+    };
+  }, [connectionStatus, roomState.phase, handleShutter]);
+
   if (
     connectionStatus === 'rejected' ||
     connectionStatus === 'kicked' ||
@@ -534,7 +654,6 @@ export const CameraPage: React.FC = () => {
     );
   }
 
-  // ================= 메인 모바일 단말기 UI (세로 모드 고정) =================
   const isPlaying = roomState.phase === 'playing';
   const isCountdown = roomState.phase === 'countdown';
   const isUploading = roomState.phase === 'uploading';
@@ -543,7 +662,15 @@ export const CameraPage: React.FC = () => {
 
   return (
     <div className="relative flex h-[100dvh] w-screen flex-col overflow-hidden bg-black text-white">
-      {/* 가로 모드 회전 경고 오버레이 (세로 모드 Portrait 고정 유도) */}
+      {/* 볼륨 변경 보조 감지용 숨김 무음 오디오 */}
+      <audio
+        ref={volumeProbeAudioRef}
+        src={SILENT_WAV_DATA_URI}
+        loop
+        playsInline
+        className="hidden"
+      />
+
       {isLandscapeWarning && (
         <div className="z-50 fixed inset-0 flex flex-col items-center justify-center bg-slate-950/95 px-8 text-center backdrop-blur-md">
           <RotateCcw className="h-14 w-14 text-amber-300 mb-4 animate-spin" />
@@ -556,7 +683,6 @@ export const CameraPage: React.FC = () => {
         </div>
       )}
 
-      {/* 상단 최소 상태 바 */}
       <div className="z-30 flex items-center justify-between px-4 pt-3 pb-2 bg-gradient-to-b from-black/85 via-black/45 to-transparent">
         <div className="flex items-center gap-2">
           <span className="inline-flex items-center gap-1.5 rounded-full bg-white/15 px-3 py-1 text-xs font-bold backdrop-blur">
@@ -580,7 +706,6 @@ export const CameraPage: React.FC = () => {
         </span>
       </div>
 
-      {/* ================= 1) 대기 & 준비 화면 ================= */}
       {isWaiting && (
         <div className="flex flex-1 flex-col items-center justify-center px-7 text-center bg-[radial-gradient(circle_at_top,_#1e293b_0%,_#090d1a_70%)]">
           <div className="mb-6 flex h-24 w-24 items-center justify-center rounded-[2rem] bg-gradient-to-br from-rose-500 to-amber-500 shadow-[0_12px_36px_rgba(244,63,94,0.45)]">
@@ -608,8 +733,11 @@ export const CameraPage: React.FC = () => {
             무지연 연속 촬영할 수 있습니다.
           </p>
 
-          {/* 모바일 카메라 권한 & 사운드 사전 허용 버튼 (게임 시작 즉시 0초 반응 보장) */}
-          <div className="mt-8 w-full max-w-xs">
+          <div className="mt-4 rounded-full border border-amber-400/35 bg-amber-500/10 px-4 py-1.5 text-xs font-bold text-amber-200">
+            💡 팁: 측면 볼륨 버튼으로도 촬영 가능!
+          </div>
+
+          <div className="mt-7 w-full max-w-xs">
             {cameraReady ? (
               <div className="flex items-center justify-center gap-2 rounded-2xl border border-emerald-400/40 bg-emerald-500/15 py-3.5 text-sm font-bold text-emerald-200">
                 <CheckCircle2 className="h-5 w-5" />
@@ -640,10 +768,8 @@ export const CameraPage: React.FC = () => {
         </div>
       )}
 
-      {/* ================= 2) 카운트다운 & 게임 진행 (전체 화면 후면 카메라) ================= */}
       {(isCountdown || isPlaying) && (
         <div className="relative flex-1 w-full overflow-hidden bg-black">
-          {/* 실시간 후면 카메라 풀스크린 프리뷰 */}
           <video
             ref={videoRef}
             autoPlay
@@ -652,7 +778,6 @@ export const CameraPage: React.FC = () => {
             className="absolute inset-0 h-full w-full object-cover"
           />
 
-          {/* 카메라 오류 시 재시도 오버레이 */}
           {cameraError && (
             <div className="z-30 absolute inset-0 flex flex-col items-center justify-center bg-slate-950/90 px-6 text-center">
               <AlertTriangle className="h-12 w-12 text-rose-400 mb-3" />
@@ -667,7 +792,6 @@ export const CameraPage: React.FC = () => {
             </div>
           )}
 
-          {/* 촬영 화이트 플래시 피드백 */}
           {flashTrigger > 0 && (
             <div
               key={flashTrigger}
@@ -675,7 +799,6 @@ export const CameraPage: React.FC = () => {
             />
           )}
 
-          {/* 카운트다운 오버레이 (카메라는 뒤에서 이미 워밍업 완료!) */}
           {isCountdown && (
             <div className="z-20 absolute inset-0 flex flex-col items-center justify-center bg-slate-950/80 backdrop-blur-sm">
               <p className="font-display text-2xl text-amber-300 mb-4">
@@ -689,16 +812,16 @@ export const CameraPage: React.FC = () => {
                   {roomState.countdownValue}
                 </span>
               </div>
+              <p className="mt-6 rounded-full bg-black/50 border border-white/15 px-4 py-1.5 text-xs font-bold text-amber-200">
+                💡 팁: 측면 볼륨 버튼으로도 촬영 가능!
+              </p>
             </div>
           )}
 
-          {/* 게임 진행 HUD: 상단 타이머 & 촬영 매수 + 하단 대형 무지연 셔터 버튼 */}
           {isPlaying && (
             <>
-              {/* 뷰파인더 십자 가이드 */}
               <div className="pointer-events-none z-10 absolute inset-x-8 inset-y-24 border border-white/25 rounded-2xl" />
 
-              {/* 남은 시간 & 촬영 매수 */}
               <div className="z-20 absolute top-3 inset-x-4 flex items-center justify-between">
                 <div
                   className={`flex items-baseline gap-1 rounded-2xl px-4 py-2 backdrop-blur-md border ${
@@ -723,8 +846,12 @@ export const CameraPage: React.FC = () => {
                 </div>
               </div>
 
-              {/* 하단 대형 초반응 셔터 버튼 (onPointerDown 무지연 캡처) */}
-              <div className="z-20 absolute bottom-0 inset-x-0 flex flex-col items-center pb-8 pt-6 bg-gradient-to-t from-black/85 via-black/40 to-transparent">
+              <div className="z-20 absolute bottom-0 inset-x-0 flex flex-col items-center pb-7 pt-5 bg-gradient-to-t from-black/90 via-black/45 to-transparent">
+                {/* 측면 물리 버튼 촬영 안내 팁 */}
+                <div className="mb-3 rounded-full bg-black/65 border border-amber-400/40 px-3.5 py-1 text-[11px] font-bold text-amber-200 backdrop-blur">
+                  💡 팁: 측면 볼륨 버튼으로도 촬영 가능!
+                </div>
+
                 <button
                   type="button"
                   onPointerDown={(e) => {
@@ -740,7 +867,7 @@ export const CameraPage: React.FC = () => {
                 <p className="mt-2.5 text-xs font-bold text-white/85 tracking-wide">
                   {localPhotoCount >= roomState.maxPhotos
                     ? '최대 20장 촬영 완료!'
-                    : '터치 즉시 촬영 (무지연)'}
+                    : '터치 또는 볼륨 버튼으로 즉시 촬영'}
                 </p>
               </div>
             </>
@@ -748,7 +875,6 @@ export const CameraPage: React.FC = () => {
         </div>
       )}
 
-      {/* ================= 3) 라운드 종료 일괄 압축 & 업로드 화면 ================= */}
       {(isUploading || isGallery) && (
         <div className="flex flex-1 flex-col items-center justify-center px-7 text-center bg-[radial-gradient(circle_at_top,_#1e293b_0%,_#090d1a_70%)]">
           <div className="mb-6 flex h-24 w-24 items-center justify-center rounded-3xl border border-sky-400/40 bg-sky-500/15 text-sky-300">

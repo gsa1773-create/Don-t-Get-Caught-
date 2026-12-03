@@ -6,12 +6,14 @@ import {
   CheckCircle2,
   Clock,
   Minus,
+  Music,
   Plus,
   Play,
   ShieldAlert,
   Smartphone,
   Sparkles,
   Square,
+  Volume1,
   Volume2,
   VolumeX,
   ArrowLeft,
@@ -50,7 +52,11 @@ export const MasterPage: React.FC = () => {
 
   const [roomState, setRoomState] = useState<RoomState>(INITIAL_STATE);
   const [connectedToServer, setConnectedToServer] = useState(false);
-  const [isMuted, setIsMuted] = useState(false);
+  const [volumePercent, setVolumePercent] = useState<number>(() =>
+    Math.round(audioEngine.getVolume() * 100)
+  );
+  const [isMuted, setIsMuted] = useState<boolean>(false);
+  const [currentBgmLabel, setCurrentBgmLabel] = useState<string>('');
   const [isRulesOpen, setIsRulesOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
@@ -79,7 +85,7 @@ export const MasterPage: React.FC = () => {
     setToastMessage(msg);
     window.setTimeout(() => {
       setToastMessage((curr) => (curr === msg ? null : curr));
-    }, 4000);
+    }, 4500);
   };
 
   useEffect(() => {
@@ -131,6 +137,14 @@ export const MasterPage: React.FC = () => {
       setRoomState(state);
     });
 
+    socket.on('room_expired', (payload: { message: string }) => {
+      sessionStorage.removeItem('dgc_master_room_id');
+      audioEngine.stopTensionBgm();
+      clearLocalPhotoMemory();
+      showToast(payload.message);
+      socket.emit('register_master', {});
+    });
+
     socket.on(
       'photo_count_updated',
       (payload: { photoCount: number; maxPhotos: number }) => {
@@ -162,6 +176,12 @@ export const MasterPage: React.FC = () => {
       }) => {
         const incoming = Array.isArray(payload.photos) ? payload.photos : [];
         setPhotos(incoming);
+
+        // 수신 완료 즉시 서버로 ACK 전송 -> 서버 RAM에 임시 보관된 사진 배열 즉시 완전 삭제 유도
+        socket.emit('photos_received_ack', {
+          roundNumber: payload.roundNumber,
+          receivedCount: incoming.length,
+        });
 
         if (incoming.length === 0) {
           setAnalyses({});
@@ -207,19 +227,23 @@ export const MasterPage: React.FC = () => {
 
     if (prevPhase !== 'playing' && currPhase === 'playing') {
       audioEngine.playStartFanfare();
-      audioEngine.startTensionBgm(() => {
+      // 매 라운드 시작 시 3종 BGM 중 랜덤 1곡 선택 재생 (직전 라운드 곡 제외 우선)
+      const chosenTrack = audioEngine.startRandomTensionBgm(() => {
         if (remainingRef.current <= 5) return 2;
         if (remainingRef.current <= 10) return 1;
         return 0;
       });
+      setCurrentBgmLabel(chosenTrack.label);
     }
 
     if (prevPhase === 'playing' && currPhase !== 'playing') {
       audioEngine.playRoundEndBuzzer();
+      setCurrentBgmLabel('');
     }
 
     if (currPhase === 'lobby' || currPhase === 'ready' || currPhase === 'gallery') {
       audioEngine.stopTensionBgm();
+      setCurrentBgmLabel('');
     }
 
     prevPhaseRef.current = currPhase;
@@ -232,9 +256,22 @@ export const MasterPage: React.FC = () => {
   }, [roomState.roomId]);
 
   const handleToggleMute = () => {
-    const next = !isMuted;
-    setIsMuted(next);
-    audioEngine.setMuted(next);
+    audioEngine.unlock();
+    const nextMuted = !isMuted;
+    setIsMuted(nextMuted);
+    audioEngine.setMuted(nextMuted);
+    if (!nextMuted && volumePercent === 0) {
+      setVolumePercent(70);
+      audioEngine.setVolume(0.7);
+    }
+  };
+
+  const handleVolumeChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    audioEngine.unlock();
+    const nextPercent = Number(e.target.value);
+    setVolumePercent(nextPercent);
+    setIsMuted(nextPercent === 0);
+    audioEngine.setVolume(nextPercent / 100);
   };
 
   const handleAdjustDuration = (delta: number) => {
@@ -305,8 +342,8 @@ export const MasterPage: React.FC = () => {
       <div className="pointer-events-none absolute -bottom-28 -right-28 h-96 w-96 rounded-full bg-sky-500/15 blur-3xl" />
 
       {/* 상단 고정 상태 바 */}
-      <header className="z-20 flex h-20 shrink-0 items-center justify-between px-8 border-b border-white/10 bg-slate-950/55 backdrop-blur-md">
-        <div className="flex items-center gap-4">
+      <header className="z-20 flex h-20 shrink-0 items-center justify-between px-6 xl:px-8 border-b border-white/10 bg-slate-950/55 backdrop-blur-md">
+        <div className="flex items-center gap-3.5">
           <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br from-rose-500 to-amber-500 shadow-lg shadow-rose-500/30">
             <Camera className="h-7 w-7 text-white" />
           </div>
@@ -320,7 +357,7 @@ export const MasterPage: React.FC = () => {
           </div>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2.5 xl:gap-3">
           {/* 눈에 띄는 규칙 설명 버튼 */}
           <button
             type="button"
@@ -331,7 +368,7 @@ export const MasterPage: React.FC = () => {
           </button>
 
           {/* 서버 & 방 코드 뱃지 */}
-          <div className="flex items-center gap-2 rounded-full border border-white/10 bg-white/5 px-4 py-2 text-sm font-bold">
+          <div className="flex items-center gap-2 rounded-full border border-white/10 bg-white/5 px-3.5 py-2 text-sm font-bold">
             <span
               className={`h-2.5 w-2.5 rounded-full ${
                 connectedToServer ? 'bg-emerald-400' : 'bg-rose-500 animate-pulse'
@@ -345,7 +382,7 @@ export const MasterPage: React.FC = () => {
 
           {/* 카메라 단말기 연결 상태 */}
           <div
-            className={`flex items-center gap-2 rounded-full border px-4 py-2 text-sm font-bold ${
+            className={`flex items-center gap-2 rounded-full border px-3.5 py-2 text-sm font-bold ${
               roomState.cameraConnected
                 ? 'border-emerald-400/50 bg-emerald-500/15 text-emerald-200'
                 : 'border-amber-400/40 bg-amber-500/10 text-amber-200'
@@ -359,19 +396,42 @@ export const MasterPage: React.FC = () => {
             </span>
           </div>
 
-          {/* 사운드 음소거 토글 */}
-          <button
-            type="button"
-            onClick={handleToggleMute}
-            className="flex h-11 w-11 items-center justify-center rounded-xl border border-white/15 bg-white/5 hover:bg-white/15 transition cursor-pointer"
-            title={isMuted ? '소리 켜기' : '음소거'}
+          {/* 실시간 볼륨 조절 컨트롤 (음소거 토글 + 0~100% 슬라이더) */}
+          <div
+            className="flex items-center gap-2.5 rounded-full border border-white/15 bg-white/5 px-3 py-1.5 backdrop-blur"
+            title="BGM 및 효과음 실시간 볼륨 조절"
           >
-            {isMuted ? (
-              <VolumeX className="h-5 w-5 text-rose-400" />
-            ) : (
-              <Volume2 className="h-5 w-5 text-sky-300" />
-            )}
-          </button>
+            <button
+              type="button"
+              onClick={handleToggleMute}
+              className="flex h-8 w-8 items-center justify-center rounded-full hover:bg-white/15 transition cursor-pointer"
+              aria-label={isMuted ? '음소거 해제' : '음소거'}
+              title={isMuted ? '소리 켜기' : '음소거'}
+            >
+              {isMuted || volumePercent === 0 ? (
+                <VolumeX className="h-5 w-5 text-rose-400" />
+              ) : volumePercent < 50 ? (
+                <Volume1 className="h-5 w-5 text-sky-300" />
+              ) : (
+                <Volume2 className="h-5 w-5 text-sky-300" />
+              )}
+            </button>
+
+            <input
+              type="range"
+              min={0}
+              max={100}
+              step={1}
+              value={isMuted ? 0 : volumePercent}
+              onChange={handleVolumeChange}
+              aria-label="마스터 볼륨 조절"
+              className="h-1.5 w-24 cursor-pointer appearance-none rounded-lg bg-slate-700 accent-sky-400"
+            />
+
+            <span className="w-9 text-right font-mono text-xs font-extrabold text-slate-200">
+              {isMuted ? '0%' : `${volumePercent}%`}
+            </span>
+          </div>
         </div>
       </header>
 
@@ -571,7 +631,7 @@ export const MasterPage: React.FC = () => {
             <div className="mt-8 flex items-center gap-4 rounded-2xl border border-white/10 bg-white/5 px-6 py-3 text-base text-slate-300">
               <ShieldAlert className="h-5 w-5 text-amber-300 shrink-0" />
               <span>
-                시작 버튼을 누르면 3초 카운트다운 후 바로 술래 카메라가 켜집니다!
+                시작 버튼을 누르면 3초 카운트다운 후 랜덤 긴장감 BGM과 함께 술래 카메라가 켜집니다!
               </span>
             </div>
 
@@ -617,9 +677,18 @@ export const MasterPage: React.FC = () => {
         {/* ================= 3-B) 게임 진행 화면 (PLAYING) ================= */}
         {roomState.phase === 'playing' && (
           <div className="flex h-full w-full max-w-5xl flex-col items-center justify-between py-4">
-            <div className="flex items-center gap-3 rounded-full border border-rose-500/60 bg-rose-500/20 px-6 py-2 text-lg font-extrabold text-rose-200 animate-pulse">
-              <span className="h-3 w-3 rounded-full bg-rose-500" />
-              <span>ROUND {roomState.roundNumber} 진행 중 · 찍히지 마세요!</span>
+            <div className="flex flex-wrap items-center justify-center gap-3">
+              <div className="flex items-center gap-3 rounded-full border border-rose-500/60 bg-rose-500/20 px-6 py-2 text-lg font-extrabold text-rose-200 animate-pulse">
+                <span className="h-3 w-3 rounded-full bg-rose-500" />
+                <span>ROUND {roomState.roundNumber} 진행 중 · 찍히지 마세요!</span>
+              </div>
+
+              {currentBgmLabel && (
+                <div className="flex items-center gap-2 rounded-full border border-sky-400/40 bg-sky-500/15 px-4 py-2 text-sm font-bold text-sky-200">
+                  <Music className="h-4 w-4 text-sky-300" />
+                  <span>BGM: {currentBgmLabel}</span>
+                </div>
+              )}
             </div>
 
             <div className="grid w-full grid-cols-12 items-center gap-8 my-auto">
